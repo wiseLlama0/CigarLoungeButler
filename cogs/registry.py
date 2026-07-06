@@ -14,6 +14,7 @@ import config
 from config import (
     WEAPONS_1H_FORUM_ID, WEAPONS_2H_FORUM_ID,
     MAP_RECORDS_FORUM_ID, FEATS_FORUM_ID, BOUNTY_CARDS_FORUM_ID,
+    MOD_ROLE_ID,
 )
 import utils.db as _db
 from utils.helpers import format_weapon_marks, nerve_log_error
@@ -580,7 +581,7 @@ async def get_lobby_stats_for_player(discord_id, cached_data=None):
     kill_shares = []  # kills / team kills — Kill Share
     warlord_vals = [] # takedowns / team kills — Warlord
     for row in subs:
-        if not row or row[2].strip() != discord_id_str:
+        if not row or len(row) <= 2 or (row[2] or '').strip() != discord_id_str:
             continue
         try:
             td_share = float(row[21]) if len(row) > 21 and row[21] else None
@@ -1993,50 +1994,8 @@ class RegistryCog(commands.Cog):
             traceback.print_exc()
             await interaction.followup.send(f"Purge error: {e}", ephemeral=True)
 
-    @app_commands.checks.has_permissions(administrator=True)
-    async def rebuild_archive(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        try:
-            player_rows = await _db.get_all_players()
-            if not player_rows:
-                await interaction.followup.send("No players found.", ephemeral=True)
-                return
-
-            total = 0
-            failed = 0
-
-            for row in player_rows:
-                if len(row) < 2 or not row[0].strip() or not row[1].strip():
-                    continue
-                try:
-                    discord_id = int(row[0].strip())
-                except ValueError:
-                    continue
-                player_name = row[1].strip()
-
-                try:
-                    weapon_marks = await calculate_weapon_marks_for_player(discord_id)
-                    if not weapon_marks:
-                        print(f"Skipping {player_name} — no marks data")
-                        continue
-                    await create_or_update_registry_card(interaction.guild, discord_id, player_name, skip_index=True)
-                    total += 1
-                    print(f"Rebuilt card for {player_name}")
-                except Exception as e:
-                    failed += 1
-                    print(f"Failed to rebuild card for {player_name}: {e}")
-
-                await asyncio.sleep(15)  # avoid rate limits
-
-            await update_archive_index(interaction.guild)
-            await interaction.followup.send(
-                f"Rebuild complete — {total} cards created/updated, {failed} failed.",
-                ephemeral=True
-            )
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            await interaction.followup.send(f"Rebuild error: {e}", ephemeral=True)
+    # rebuild_archive removed: it was never registered (missing @app_commands.command)
+    # and /bulk_refresh_cards does the same job with saner pacing.
 
     @app_commands.command(name="import_single", description="Import one player's legacy registry data by name (admin only).")
     @app_commands.checks.has_permissions(administrator=True)

@@ -1090,7 +1090,9 @@ class BountyCog(commands.Cog):
                 import datetime as _dt
                 completions.append({"id": player_id, "name": player_name,
                                     "date": _dt.datetime.now(_dt.timezone.utc).strftime('%b %d')})
-                await save_bounty_state(brow[15], weapons, brow[6] == '1', completions)
+                # brow[15] is the id as a string; the bounties.id column is an
+                # integer and asyncpg won't coerce, so cast like every other caller
+                await save_bounty_state(int(brow[15]), weapons, brow[6] == '1', completions)
 
         # Retroactive credit — a legacy-bounties record shows on the card directly,
         # no matter the weapon requirements. This is what makes Plague work.

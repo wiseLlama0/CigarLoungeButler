@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 
 import config
 import utils.db as _db
+from utils import runtime as _runtime
 
 # ── Submission queue / lock (was in utils.sheets, now local) ──────────────────
 _submission_queues: dict  = {}
@@ -175,6 +176,7 @@ class SubmitView(discord.ui.View):
             await interaction.response.send_message("Already processing your submission — please wait.", ephemeral=True)
             return
         _active_vision.add(msg_id)
+        _runtime.submission_start()  # balanced by submission_end() on both exit paths below
 
         # Check for image before deferring — no image = instant response, no loading state
         def _has_image(msg):
@@ -190,7 +192,7 @@ class SubmitView(discord.ui.View):
         if not has_image:
             # No image — skip vision entirely, go straight to class select instantly
             _active_vision.discard(msg_id)
-            _bot_module.submission_end()
+            _runtime.submission_end()
             caption = self.original_message.content.strip()
             detected_weapon, detected_subclass = parse_submission_text(caption) if caption else (None, None)
             if detected_weapon or detected_subclass:
@@ -360,7 +362,7 @@ class SubmitView(discord.ui.View):
             except Exception:
                 pass
             _active_vision.discard(msg_id)
-            _bot_module.submission_end()
+            _runtime.submission_end()
 
     @discord.ui.button(label='Dismiss', style=discord.ButtonStyle.grey, emoji='✖️')
     async def dismiss_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1235,10 +1237,13 @@ class EditFieldSelect(discord.ui.Select):
         ev = self.edit_view
 
         if field == "weapon":
-            all_classes = sorted([c for c in CLASS_WEAPON_MAP.keys() if c not in ["Longbowman", "Crossbowman", "Skirmisher"]] + ["Archer"])
-            view = ClassSelectView(ev.original_message, None, "all", all_classes)
+            # Must stay inside the edit flow (_apply_edit): routing through the
+            # fresh-submission ClassSelectView used to end in finalise_submission,
+            # which either no-opped (dedup window) or inserted a duplicate row
+            # instead of correcting the existing one.
+            view = EditClassSelectView(ev)
             await interaction.response.edit_message(
-                content="**Edit weapon:** Which class were you playing?",
+                content="**Edit Weapon:** Which class were you playing?",
                 view=view
             )
         elif field == "map":
@@ -1263,6 +1268,51 @@ class EditFieldSelect(discord.ui.Select):
             )
 
 
+class EditClassSelectView(discord.ui.View):
+    def __init__(self, edit_view):
+        super().__init__(timeout=300)
+        self.add_item(EditClassSelect(edit_view))
+
+class EditClassSelect(discord.ui.Select):
+    """Class picker for the edit flow. Unlike the fresh-submission ClassSelect,
+    the chain ends in _apply_edit so the existing row is corrected in place."""
+    def __init__(self, edit_view):
+        self.edit_view = edit_view
+        CLASS_ORDER = ["Knight", "Vanguard", "Footman", "Archer"]
+        subclasses = sorted(
+            CLASS_WEAPON_MAP.keys(),
+            key=lambda c: (CLASS_ORDER.index(SUBCLASS_PARENT.get(c, ""))
+                           if SUBCLASS_PARENT.get(c) in CLASS_ORDER else 99, c))
+        options = [discord.SelectOption(label=c, description=SUBCLASS_PARENT.get(c))
+                   for c in subclasses[:25]]
+        super().__init__(placeholder="Choose class...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        selected_class = self.values[0]
+        view = EditWeaponSelectView(self.edit_view, selected_class)
+        await interaction.response.edit_message(
+            content=f"**Edit Weapon:** Class `{selected_class}` — which weapon?",
+            view=view)
+
+class EditWeaponSelectView(discord.ui.View):
+    def __init__(self, edit_view, selected_class):
+        super().__init__(timeout=300)
+        self.add_item(EditWeaponSelect(edit_view, selected_class))
+
+class EditWeaponSelect(discord.ui.Select):
+    def __init__(self, edit_view, selected_class):
+        self.edit_view = edit_view
+        self.selected_class = selected_class
+        weapons = get_all_weapons_for_class(selected_class)
+        options = [discord.SelectOption(label=w) for w in weapons[:25]]
+        super().__init__(placeholder="Choose weapon...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        ev = self.edit_view
+        ev.cls = self.selected_class
+        ev.weapon = self.values[0]
+        await _apply_edit(interaction, ev)
+
 class EditMapSelectView(discord.ui.View):
     def __init__(self, edit_view):
         super().__init__(timeout=300)
@@ -1286,8 +1336,9 @@ class EditFactionSelectView(discord.ui.View):
 class EditFactionSelect(discord.ui.Select):
     def __init__(self, edit_view):
         self.edit_view = edit_view
-        factions = MAP_FACTIONS.get(edit_view.map_name, {})
-        options = [discord.SelectOption(label=f) for f in factions.keys()] if factions else [
+        # MAP_FACTIONS values are lists of faction names for that map
+        factions = MAP_FACTIONS.get(edit_view.map_name, [])
+        options = [discord.SelectOption(label=f) for f in factions] if factions else [
             discord.SelectOption(label="Agatha"),
             discord.SelectOption(label="Mason"),
             discord.SelectOption(label="Tenosia"),
@@ -1454,6 +1505,7 @@ async def _submission_worker(guild_id):
     while True:
         item = await queue.get()
         interaction = item[0]
+        _runtime.submission_start()  # keep SIGTERM drain waiting while a run is written
         try:
             _, original_message, prompt_msg, args = item
             await asyncio.wait_for(
@@ -1477,6 +1529,7 @@ async def _submission_worker(guild_id):
             except Exception:
                 pass
         finally:
+            _runtime.submission_end()
             _queued_msgs.discard(item[1].id)
             queue.task_done()
 
@@ -1832,6 +1885,8 @@ async def _do_finalise_submission(interaction, original_message, prompt_msg, sel
 
     # Log to Postgres first so we get the row id
     submission_row = None
+    dup_weapon = None  # stays None if log_submission itself fails, so the
+                       # dedup branch below reads "no duplicate" instead of NameError
     try:
         log_result = await log_submission(
             interaction.user.display_name,
@@ -1943,10 +1998,14 @@ async def _do_finalise_submission(interaction, original_message, prompt_msg, sel
     _user_name = interaction.user.display_name
 
     async def _bg_tasks():
-        # is_new_player is (re)computed later in this task's milestone section, which
-        # makes it a local — initialize it up front so the butler hooks below can
-        # read it without an UnboundLocalError (regression from backgrounding).
-        is_new_player = False
+        # The Butler's new-player greeting below runs before the stats section
+        # recomputes this, so compute it for real up front (a False placeholder
+        # here used to make the greeting + Unbound role unreachable). The run is
+        # already written, so exactly one stored submission means it was their first.
+        try:
+            is_new_player = len(await _db.get_submissions_by_player(_user_id, limit=2)) == 1
+        except Exception:
+            is_new_player = False
         # weapon_hs — only if score qualifies for the weapon leaderboard (not VIP, not ranged)
         # and beats the player's own existing score on that board
         if not vip and not is_ranged:

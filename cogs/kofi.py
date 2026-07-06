@@ -79,9 +79,13 @@ class KofiCog(commands.Cog, name="KofiCog"):
 
             payload = json.loads(raw)
 
-            # Verify token
+            # Verify token — fail CLOSED: with no KOFI_TOKEN configured, anyone
+            # who finds the endpoint could otherwise inject fake donations.
             expected = os.environ.get("KOFI_TOKEN", "")
-            if expected and payload.get("verification_token") != expected:
+            if not expected:
+                log.warning("[KOFI] KOFI_TOKEN not configured — rejecting webhook")
+                return web.Response(status=403, text="forbidden")
+            if payload.get("verification_token") != expected:
                 log.warning("[KOFI] Invalid verification token")
                 return web.Response(status=403, text="forbidden")
 
@@ -142,10 +146,9 @@ class KofiCog(commands.Cog, name="KofiCog"):
 async def setup(bot: commands.Bot):
     cog = KofiCog(bot)
     await bot.add_cog(cog)
-    # Register the webhook route on the existing aiohttp app
-    import bot as bot_module
-    if hasattr(bot_module, '_web_app'):
-        bot_module._web_app.router.add_post("/kofi", cog.handle_webhook)
-        log.info("[KOFI] Webhook route registered at /kofi")
-    else:
-        log.warning("[KOFI] No _web_app found — webhook route not registered")
+    # Register the webhook route on the shared aiohttp app. Never `import bot`
+    # here: the entrypoint runs as __main__, so that would re-execute bot.py as
+    # a second module and attach the route to a web app that is never served.
+    from utils import runtime
+    runtime.web_app.router.add_post("/kofi", cog.handle_webhook)
+    log.info("[KOFI] Webhook route registered at /kofi")

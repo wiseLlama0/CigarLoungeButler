@@ -699,10 +699,20 @@ class AdminCog(commands.Cog):
         except Exception as e:
             await interaction.followup.send(f"❌ DB error: {e}", ephemeral=True)
             return
+        # Prefer the Players-table name over the live display name (same reasoning
+        # as award_marks below); the old code referenced award_marks' _canonical_name
+        # here, which doesn't exist in this scope, so every card refresh failed.
+        card_name = player.display_name
+        try:
+            _prow = await _db.get_player(str(player.id))
+            if _prow and len(_prow) > 1 and (_prow[1] or '').strip():
+                card_name = _prow[1].strip()
+        except Exception as e:
+            print(f"[SET_FEAT] canonical-name lookup failed for {player.id}, using display_name: {e}")
         card_status = "and refreshed their card"
         try:
             from cogs.registry import create_or_update_registry_card
-            await create_or_update_registry_card(interaction.guild, str(player.id), _canonical_name)
+            await create_or_update_registry_card(interaction.guild, str(player.id), card_name)
         except Exception as e:
             card_status = f"but card refresh failed: {e}"
             print(f"[SET_FEAT] card refresh error for {player.display_name}: {e}")

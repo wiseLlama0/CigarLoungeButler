@@ -8,32 +8,18 @@ from discord.ext import commands
 
 import config
 
-# ---------------------------------------------------------------------------
-# Graceful shutdown — shared state imported by cogs via `import bot`
-# ---------------------------------------------------------------------------
-_shutting_down = False
-_active_submissions = 0
-
-def is_shutting_down():
-    return _shutting_down
-
-def submission_start():
-    global _active_submissions
-    _active_submissions += 1
-
-def submission_end():
-    global _active_submissions
-    _active_submissions = max(0, _active_submissions - 1)
-
-
-_web_app = web.Application()
+# Graceful-shutdown state lives in utils/runtime.py so cogs share it —
+# `import bot` from a cog would create a second module instance (the
+# entrypoint runs as __main__), splitting the counter across two copies.
+from utils import runtime
 
 
 async def run_healthcheck():
-    """Minimal HTTP server so Railway's healthcheck passes."""
+    """Minimal HTTP server so Railway's healthcheck passes. Serves the shared
+    runtime.web_app so cog-registered routes (e.g. /kofi) are actually live."""
     async def handle(request):
         return web.Response(text="ok")
-    app = _web_app
+    app = runtime.web_app
     app.router.add_get("/", handle)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -128,14 +114,13 @@ async def on_app_command_error(
 
 
 async def _graceful_shutdown():
-    global _shutting_down
-    _shutting_down = True
+    runtime.begin_shutdown()
     print("[SHUTDOWN] SIGTERM received — draining active submissions...")
     for _ in range(60):
-        if _active_submissions == 0:
+        if runtime.active_submissions() == 0:
             break
         await asyncio.sleep(0.5)
-    print(f"[SHUTDOWN] Drained ({_active_submissions} remaining). Closing bot.")
+    print(f"[SHUTDOWN] Drained ({runtime.active_submissions()} remaining). Closing bot.")
     await bot.close()
 
 
@@ -145,7 +130,6 @@ async def main():
         signal.SIGTERM,
         lambda: asyncio.ensure_future(_graceful_shutdown())
     )
-    await run_healthcheck()
     # Initialise Postgres pool if DATABASE_URL is configured
     if os.environ.get('DATABASE_URL'):
         from utils.db import db_init, db_close
@@ -162,6 +146,9 @@ async def main():
             except Exception as e:
                 print(f"❌ Failed to load {cog}: {e}")
                 traceback.print_exc()
+        # Start the web server AFTER extensions load: aiohttp freezes the router
+        # at AppRunner.setup(), so cog webhook routes (kofi) must be added first.
+        await run_healthcheck()
         try:
             await bot.start(config.TOKEN)
         except discord.HTTPException as e:
