@@ -1,5 +1,11 @@
 -- schema.sql — Cigar Lounge Butler Postgres schema
 -- Run once against your Railway Postgres instance to create all tables.
+--
+-- Kept in sync with utils/db.py, which is the source of truth: several
+-- tables/columns below are also created at runtime by db.py (CREATE TABLE
+-- IF NOT EXISTS / ALTER TABLE ADD COLUMN IF NOT EXISTS), so an existing
+-- database self-heals. This file exists so a fresh database can be
+-- bootstrapped in one shot.
 
 CREATE TABLE IF NOT EXISTS submissions (
     id                SERIAL PRIMARY KEY,
@@ -25,18 +31,24 @@ CREATE TABLE IF NOT EXISTS submissions (
     team_td_ratio     REAL,
     team_kill_share   REAL,
     team_td_share     REAL,
-    second_place_td   INTEGER
+    second_place_td   INTEGER,
+    score             BIGINT
 );
 
 CREATE TABLE IF NOT EXISTS players (
-    discord_id        TEXT PRIMARY KEY,
-    player_name       TEXT NOT NULL,
-    forum_thread_id   TEXT,
-    total_marks       INTEGER DEFAULT 0,
-    submission_count  INTEGER DEFAULT 0,
-    last_submission   TIMESTAMP,
-    weapon_marks      TEXT,
-    class_marks       TEXT
+    discord_id          TEXT PRIMARY KEY,
+    player_name         TEXT NOT NULL,
+    forum_thread_id     TEXT,
+    total_marks         INTEGER DEFAULT 0,
+    submission_count    INTEGER DEFAULT 0,
+    last_submission     TIMESTAMP,
+    weapon_marks        TEXT,
+    class_marks         TEXT,
+    igns                TEXT[] DEFAULT '{}',
+    -- Manual feat-count overrides (NULL = not set, auto-detection applies)
+    kills_100_count     INTEGER,
+    takedowns_200_count INTEGER,
+    triple_count        INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS leaderboards (
@@ -73,7 +85,8 @@ CREATE TABLE IF NOT EXISTS bounties (
     completions_msg_id TEXT,
     bonus_msg_id       TEXT,
     progress_msg_id    TEXT,
-    start_date         DATE
+    start_date         DATE,
+    bonus_completions  TEXT DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS bounty_players (
@@ -126,27 +139,22 @@ CREATE TABLE IF NOT EXISTS challenge_rules (
     section    TEXT
 );
 
+-- Currently unused by the cogs (add_snapshot/get_snapshots have no callers),
+-- but kept matching utils/db.py so the functions work if wired back up.
 CREATE TABLE IF NOT EXISTS snapshots (
-    id             SERIAL PRIMARY KEY,
-    snapshot_date  DATE,
-    total_subs     INTEGER,
-    weekly_subs    INTEGER,
-    active_players INTEGER,
-    top_weapon_1   TEXT,
-    top_weapon_2   TEXT,
-    top_weapon_3   TEXT,
-    top_weapon_4   TEXT,
-    top_weapon_5   TEXT,
-    top_map_1      TEXT,
-    top_map_2      TEXT,
-    top_map_3      TEXT,
-    avg_td         REAL,
-    avg_kills      REAL,
-    highscores_set INTEGER,
-    boards_updated INTEGER,
-    trend_weapon_1 TEXT,
-    trend_weapon_2 TEXT,
-    trend_weapon_3 TEXT
+    id              SERIAL PRIMARY KEY,
+    snapshot_date   DATE UNIQUE,
+    total_subs      INTEGER,
+    weekly_subs     INTEGER,
+    active_players  INTEGER,
+    top_weapons     TEXT,
+    top_maps        TEXT,
+    avg_td          REAL,
+    avg_kills       REAL,
+    highscores_set  INTEGER,
+    boards_updated  INTEGER,
+    trend_direction TEXT,
+    previous_subs   INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS hundred_handed (
@@ -165,9 +173,60 @@ CREATE TABLE IF NOT EXISTS index_posts (
     message_id TEXT
 );
 
--- Indexes for common query patterns
+CREATE TABLE IF NOT EXISTS kofi_donations (
+    id                  SERIAL PRIMARY KEY,
+    kofi_transaction_id TEXT UNIQUE,
+    donor_name          TEXT,
+    amount              NUMERIC(10,2),
+    currency            TEXT,
+    received_at         TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS kofi_dashboard (
+    id         INT PRIMARY KEY DEFAULT 1,
+    channel_id BIGINT,
+    message_id BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS seasons (
+    id         SERIAL PRIMARY KEY,
+    label      TEXT,
+    started_at TIMESTAMPTZ DEFAULT NOW(),
+    ended_at   TIMESTAMPTZ,
+    thread_id  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS season_bonus (
+    id          SERIAL PRIMARY KEY,
+    season_id   INT NOT NULL,
+    player_name TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    points      INT NOT NULL,
+    awarded_at  TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(season_id, player_name, reason)
+);
+
+CREATE TABLE IF NOT EXISTS season_features (
+    season_id INT NOT NULL,
+    slot      TEXT NOT NULL,
+    value     TEXT,
+    PRIMARY KEY (season_id, slot)
+);
+
+CREATE TABLE IF NOT EXISTS alltime_records (
+    board_name  TEXT NOT NULL,
+    player_name TEXT NOT NULL,
+    discord_id  TEXT,
+    score       INT NOT NULL,
+    PRIMARY KEY (board_name, player_name)
+);
+
+-- Indexes for common query patterns (mirrors _INDEXES in utils/db.py)
 CREATE INDEX IF NOT EXISTS idx_submissions_discord_id ON submissions(discord_id);
-CREATE INDEX IF NOT EXISTS idx_submissions_weapon ON submissions(weapon);
-CREATE INDEX IF NOT EXISTS idx_submissions_map ON submissions(map);
+CREATE INDEX IF NOT EXISTS idx_submissions_weapon     ON submissions(weapon);
+CREATE INDEX IF NOT EXISTS idx_submissions_map        ON submissions(map);
 CREATE INDEX IF NOT EXISTS idx_leaderboard_data_board ON leaderboard_data(board_name);
-CREATE INDEX 
+CREATE INDEX IF NOT EXISTS idx_ld_board_discord       ON leaderboard_data(board_name, discord_id);
+CREATE INDEX IF NOT EXISTS idx_ld_discord_id          ON leaderboard_data(discord_id);
+CREATE INDEX IF NOT EXISTS idx_ld_message_link        ON leaderboard_data(message_link);
+CREATE INDEX IF NOT EXISTS idx_bounty_players_title   ON bounty_players(bounty_title);
